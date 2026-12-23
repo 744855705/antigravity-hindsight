@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "hindsight": {
+      "command": "node",
+      "args": [
+        "-e",
+        "const fs=require('node:fs'),os=require('node:os'),p=require('node:path'),u=require('node:url');const r=[process.env.PLUGIN_ROOT,p.join(os.homedir(),'.gemini','config','plugins','antigravity-hindsight'),process.cwd()].find(d=>d&&fs.existsSync(p.join(d,'src','mcp-router.js')));if(!r){console.error('antigravity-hindsight: cannot locate src/mcp-router.js');process.exit(1);}import(u.pathToFileURL(p.join(r,'src','mcp-router.js')).href).then(m=>m.startRouterServer()).catch(e=>{console.error(e);process.exit(1);});"
+      ],
+      "env": {
+        "HINDSIGHT_MCP_HARNESS": "antigravity-cli"
+      }
+    }
+  }
+}

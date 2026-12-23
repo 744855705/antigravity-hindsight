@@ -1,0 +1,11 @@
+{
+  "name": "antigravity-hindsight",
+  "displayName": "Antigravity Hindsight",
+  "version": "0.1.0",
+  "description": "Drop-in Antigravity replacement for @vectorize-io/hindsight-coding-agents with multi-workspace MCP routing, upstream whitelist enforcement, and zero-patch upstream updates.",
+  "suggestedPrompts": [
+    "Diagnose Hindsight memory status and bank routing for this workspace",
+    "Search Hindsight project pages for recent architecture decisions",
+    "List all Hindsight knowledge pages for this repository"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "antigravity-hindsight",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-patch Antigravity replacement plugin for @vectorize-io/hindsight-coding-agents with multi-workspace MCP routing and upstream whitelist enforcement.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@vectorize-io/hindsight-coding-agents": "^0.10.1"
+  },
+  "scripts": {
+    "sync:upstream": "node bin/sync-upstream.js",
+    "update:upstream": "node ops/update-upstream.mjs",
+    "doctor": "node bin/doctor.js",
+    "check": "node --check src/upstream.js && node --check src/workspace-bridge.js && node --check src/mcp-router.js && node --check hooks/pre-invocation.js && node --check hooks/pre-tool-use.js && node --check hooks/stop.js && node --check bin/sync-upstream.js && node --check bin/doctor.js && node --check ops/update-upstream.mjs && node --check test/router.test.mjs",
+    "test": "node test/router.test.mjs"
+  },
+  "license": "Apache-2.0"
+}
