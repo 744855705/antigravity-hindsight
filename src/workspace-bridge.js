@@ -77,11 +77,16 @@ export function canonicalPath(input) {
   return real === root ? real : real.replace(/[\\/]+$/, "")
 }
 
+export function isFilesystemRoot(dir) {
+  const norm = canonicalPath(dir)
+  if (!norm) return true
+  return norm === path.parse(norm).root
+}
+
 export function isHostDefaultCwd(dir, pluginRoot = PLUGIN_ROOT) {
   const norm = canonicalPath(dir)
   if (!norm) return true
-  const root = path.parse(norm).root
-  if (norm === root) return true
+  if (norm === path.parse(norm).root) return true
   const blocked = [
     canonicalPath(pluginRoot),
     canonicalPath(path.join(os.homedir(), ".gemini", "config")),
@@ -102,12 +107,24 @@ export function isHostDefaultCwd(dir, pluginRoot = PLUGIN_ROOT) {
   return false
 }
 
-export function antigravityEventCwd(ev) {
+export function antigravityEventWorkspaces(ev) {
+  const found = []
   if (Array.isArray(ev?.workspacePaths)) {
     for (const candidate of ev.workspacePaths) {
-      if (typeof candidate === "string" && candidate.trim()) return candidate.trim()
+      const norm = canonicalPath(candidate)
+      if (norm && !isFilesystemRoot(norm) && !found.includes(norm)) found.push(norm)
     }
   }
+  if (found.length === 0 && typeof ev?.cwd === "string") {
+    const norm = canonicalPath(ev.cwd)
+    if (norm && !isFilesystemRoot(norm)) found.push(norm)
+  }
+  return found
+}
+
+export function antigravityEventCwd(ev) {
+  const all = antigravityEventWorkspaces(ev)
+  if (all.length > 0) return all[0]
   if (typeof ev?.cwd === "string" && ev.cwd.trim()) return ev.cwd.trim()
   return undefined
 }
@@ -256,6 +273,7 @@ export function writeCallTicket({
   toolName,
   args,
   cwd,
+  workspaces,
   conversationId,
   toolCallId,
   rawToolName,
@@ -263,6 +281,9 @@ export function writeCallTicket({
 }) {
   const normCwd = canonicalPath(cwd)
   if (!normCwd) return undefined
+  const normWorkspaces = Array.isArray(workspaces)
+    ? [...new Set(workspaces.map(canonicalPath).filter((w) => w && !isFilesystemRoot(w)))]
+    : [normCwd]
   const dir = ticketsDir()
   const rand = Math.random().toString(36).slice(2, 10)
   const file = path.join(dir, `${String(now).padStart(15, "0")}-${process.pid}-${rand}.json`)
@@ -272,6 +293,7 @@ export function writeCallTicket({
     toolName: toolName || "*",
     argsKey: canonicalArgsKey(args),
     cwd: normCwd,
+    workspaces: normWorkspaces,
     conversationId: typeof conversationId === "string" ? conversationId : undefined,
     toolCallId: typeof toolCallId === "string" ? toolCallId : undefined,
     rawToolName: typeof rawToolName === "string" ? rawToolName : undefined,
@@ -355,6 +377,7 @@ export function consumeCallTicket(
       if (tryConsumeFile(item.file)) {
         return {
           cwd: item.entry.cwd,
+          workspaces: Array.isArray(item.entry.workspaces) ? item.entry.workspaces : [item.entry.cwd],
           conversationId: item.entry.conversationId,
           matchedBy: "pre-tool-ticket-exact",
           ageMs: item.age,
@@ -369,6 +392,7 @@ export function consumeCallTicket(
       if (tryConsumeFile(item.file)) {
         return {
           cwd: item.entry.cwd,
+          workspaces: Array.isArray(item.entry.workspaces) ? item.entry.workspaces : [item.entry.cwd],
           conversationId: item.entry.conversationId,
           matchedBy: "pre-tool-ticket-tool",
           ageMs: item.age,
@@ -383,6 +407,7 @@ export function consumeCallTicket(
       if (tryConsumeFile(item.file)) {
         return {
           cwd: item.entry.cwd,
+          workspaces: Array.isArray(item.entry.workspaces) ? item.entry.workspaces : [item.entry.cwd],
           conversationId: item.entry.conversationId,
           matchedBy: "pre-tool-ticket-wildcard",
           ageMs: item.age,
@@ -402,13 +427,23 @@ function safeSessionName(conversationId) {
   return `${encodeURIComponent(String(conversationId)).replace(/%/g, "_")}.json`
 }
 
-export function recordSessionWorkspace({ conversationId, cwd, source = "pre-invocation", now = Date.now() }) {
+export function recordSessionWorkspace({
+  conversationId,
+  cwd,
+  workspaces,
+  source = "pre-invocation",
+  now = Date.now(),
+}) {
   const normCwd = canonicalPath(cwd)
-  if (!normCwd) return
+  if (!normCwd || isFilesystemRoot(normCwd)) return
+  const normWorkspaces = Array.isArray(workspaces)
+    ? [...new Set(workspaces.map(canonicalPath).filter((w) => w && !isFilesystemRoot(w)))]
+    : [normCwd]
   const record = {
     version: 1,
     conversationId: typeof conversationId === "string" && conversationId ? conversationId : "default",
     cwd: normCwd,
+    workspaces: normWorkspaces.length ? normWorkspaces : [normCwd],
     source,
     ts: now,
   }
@@ -470,7 +505,7 @@ export function resolveFromActiveSessions({
       if (!entry || typeof entry.ts !== "number" || typeof entry.cwd !== "string") continue
       const age = now - entry.ts
       if (age < 0 || age > activeWindowMs) continue
-      if (isHostDefaultCwd(entry.cwd, pluginRoot)) continue
+      if (isFilesystemRoot(entry.cwd)) continue
       recent.push({ ...entry, age })
     }
   }
@@ -484,6 +519,7 @@ export function resolveFromActiveSessions({
     return {
       status: "resolved",
       cwd: hotWorkspaces[0],
+      workspaces: Array.isArray(hot[0].workspaces) ? hot[0].workspaces : [hotWorkspaces[0]],
       conversationId: hot[0].conversationId,
       source: "pre-invocation-single",
       ageMs: hot[0].age,
@@ -501,6 +537,7 @@ export function resolveFromActiveSessions({
     return {
       status: "resolved",
       cwd: recent[0].cwd,
+      workspaces: Array.isArray(recent[0].workspaces) ? recent[0].workspaces : [recent[0].cwd],
       conversationId: recent[0].conversationId,
       source: "pre-invocation-recent",
       ageMs: recent[0].age,
@@ -513,11 +550,12 @@ export function resolveFromActiveSessions({
     typeof active.ts === "number" &&
     typeof active.cwd === "string" &&
     now - active.ts <= activeWindowMs &&
-    !isHostDefaultCwd(active.cwd, pluginRoot)
+    !isFilesystemRoot(active.cwd)
   ) {
     return {
       status: "resolved",
       cwd: active.cwd,
+      workspaces: Array.isArray(active.workspaces) ? active.workspaces : [active.cwd],
       conversationId: active.conversationId,
       source: "pre-invocation-active",
       ageMs: now - active.ts,

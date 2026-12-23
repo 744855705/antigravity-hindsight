@@ -36,6 +36,7 @@ import {
   canonicalPath,
   consumeCallTicket,
   extractExplicitWorkspaceArg,
+  isFilesystemRoot,
   isHostDefaultCwd,
   resolveFromActiveSessions,
   stripWorkspaceArgs,
@@ -46,12 +47,17 @@ const DEFAULT_IDLE_TTL_MS = 15 * 60 * 1000
 const REAP_INTERVAL_MS = 60 * 1000
 const REFLECT_TIMEOUT_MS = 360_000
 const DEFAULT_TOOL_TIMEOUT_MS = 120_000
+const RECALL_FALLBACK_TIMEOUT_MS = 20_000
+const PAGE_FALLBACK_TIMEOUT_MS = 15_000
 const ROOTS_TIMEOUT_MS = 2_000
+
+const TRANSIENT_REFLECT_ERROR_RE =
+  /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|fetch failed|other side closed|socket|timed out|-> 50[234]|reflect 50[234]|model_unavailable/i
 
 const WORKSPACE_CWD_SCHEMA = {
   type: "string",
   description:
-    "Optional absolute path of the active workspace directory. Normally resolved automatically from Antigravity hooks; pass explicitly only when multiple workspaces are active simultaneously or when prompted.",
+    "Optional absolute path of the workspace directory to query. Defaults to the session's primary workspace; pass explicitly in multi-workspace sessions to query another open repository (still subject to ~/.hindsight/coding-agent.json optInPaths whitelist).",
 }
 
 const SCHEMA_FIELDS = [
@@ -411,26 +417,38 @@ export async function resolveCallWorkspace({
   const envOverride = env.HINDSIGHT_MCP_PROJECT_CWD?.trim()
   if (envOverride && !envOverride.includes("${")) {
     const norm = canonicalPath(envOverride)
-    if (norm) return { status: "resolved", cwd: norm, source: "env-project-cwd" }
+    if (norm && !isFilesystemRoot(norm)) {
+      return { status: "resolved", cwd: norm, source: "env-project-cwd" }
+    }
   }
 
-  // Priority 2: Host-verified PreToolUse synchronous ticket (per-call authority)
+  // Consume any matching PreToolUse ticket now so it never leaks to a later call,
+  // even when the caller explicitly passes `workspace_cwd` in a multi-workspace session.
   const ticket = consumeCallTicket(toolName, rawArgs)
-  if (ticket?.cwd && !isHostDefaultCwd(ticket.cwd, pluginRoot)) {
+
+  // Priority 2: Explicit `workspace_cwd` argument (allows switching repos inside multi-workspace
+  // sessions, including when querying the plugin repository itself; upstream still enforces optInPaths).
+  const explicit = extractExplicitWorkspaceArg(rawArgs)
+  if (explicit) {
+    const norm = canonicalPath(explicit)
+    if (norm && !isFilesystemRoot(norm)) {
+      return {
+        status: "resolved",
+        cwd: norm,
+        source: "explicit-arg",
+        sessionWorkspaces: ticket?.workspaces,
+      }
+    }
+  }
+
+  // Priority 3: Host-verified PreToolUse synchronous ticket (per-call authority)
+  if (ticket?.cwd && !isFilesystemRoot(ticket.cwd)) {
     return {
       status: "resolved",
       cwd: ticket.cwd,
       source: ticket.matchedBy,
       conversationId: ticket.conversationId,
-    }
-  }
-
-  // Priority 3: Explicit `workspace_cwd` argument
-  const explicit = extractExplicitWorkspaceArg(rawArgs)
-  if (explicit) {
-    const norm = canonicalPath(explicit)
-    if (norm && !isHostDefaultCwd(norm, pluginRoot)) {
-      return { status: "resolved", cwd: norm, source: "explicit-arg" }
+      sessionWorkspaces: ticket.workspaces,
     }
   }
 
@@ -450,6 +468,7 @@ export async function resolveCallWorkspace({
       cwd: fromSession.cwd,
       source: fromSession.source,
       conversationId: fromSession.conversationId,
+      sessionWorkspaces: fromSession.workspaces,
     }
   }
   if (fromSession.status === "ambiguous") {
@@ -460,6 +479,7 @@ export async function resolveCallWorkspace({
   }
 
   // Priority 6: Native CLI process.cwd() when launched inside a real project
+  // (only here do we reject pluginRoot / host default launch directories)
   if (!isHostDefaultCwd(processCwd, pluginRoot)) {
     const norm = canonicalPath(processCwd)
     if (norm) return { status: "resolved", cwd: norm, source: "process-cwd" }
@@ -467,6 +487,244 @@ export async function resolveCallWorkspace({
 
   // Priority 7: Fail closed — never silently query `/`
   return { status: "unresolved" }
+}
+
+export function compactPageDescription(text, maxChars = 160) {
+  if (typeof text !== "string") return text
+  let clean = text
+    .replace(/\s*Scope this page to\b[\s\S]*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!clean) clean = text.replace(/\s+/g, " ").trim()
+  const sentenceEnd = clean.search(/[?？。.]\s+/)
+  if (sentenceEnd > 20 && sentenceEnd + 1 <= maxChars) {
+    return clean.slice(0, sentenceEnd + 1)
+  }
+  if (clean.length <= maxChars) return clean
+  return `${clean.slice(0, maxChars - 1).trimEnd()}…`
+}
+
+export function compactPageToolResult(toolName, toolResult) {
+  if (process.env.ANTIGRAVITY_HINDSIGHT_COMPACT_DESCRIPTIONS === "0") return toolResult
+  if (toolName !== "hindsight_list_pages" && toolName !== "hindsight_search_pages") return toolResult
+  if (!toolResult || toolResult.isError || !Array.isArray(toolResult.content)) return toolResult
+  const first = toolResult.content[0]
+  if (!first || first.type !== "text" || typeof first.text !== "string") return toolResult
+  try {
+    const parsed = JSON.parse(first.text)
+    if (!parsed || typeof parsed !== "object") return toolResult
+    const list =
+      toolName === "hindsight_list_pages"
+        ? parsed.items
+        : toolName === "hindsight_search_pages"
+          ? parsed.pages
+          : null
+    if (!Array.isArray(list)) return toolResult
+    let changed = false
+    for (const item of list) {
+      if (item && typeof item.description === "string") {
+        const next = compactPageDescription(item.description)
+        if (next !== item.description) {
+          item.description = next
+          changed = true
+        }
+      }
+    }
+    if (!changed) return toolResult
+    return {
+      ...toolResult,
+      content: [
+        { ...first, text: JSON.stringify(parsed, null, 2) },
+        ...toolResult.content.slice(1),
+      ],
+    }
+  } catch {
+    return toolResult
+  }
+}
+
+function readJsonOrEmpty(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"))
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function resolveFallbackAuth(configFile, harness, cwd, bankId) {
+  const raw = readJsonOrEmpty(configFile)
+  const layers = [raw]
+  if (raw.harnesses && typeof raw.harnesses[harness] === "object") {
+    layers.push(raw.harnesses[harness])
+  }
+  if (raw.paths && typeof raw.paths === "object" && cwd) {
+    let best
+    for (const [prefix, section] of Object.entries(raw.paths)) {
+      const normPrefix = canonicalPath(prefix)
+      if (!normPrefix || !section || typeof section !== "object") continue
+      if (cwd === normPrefix || cwd.startsWith(`${normPrefix}${path.sep}`)) {
+        if (!best || normPrefix.length > best.len) best = { len: normPrefix.length, section }
+      }
+    }
+    if (best) layers.push(best.section)
+  }
+  if (raw.banks && typeof raw.banks[bankId] === "object") {
+    layers.push(raw.banks[bankId])
+  }
+
+  let apiToken = process.env.HINDSIGHT_API_TOKEN?.trim() || undefined
+  let apiHeaders = {}
+  for (const layer of layers) {
+    if (typeof layer.apiToken === "string" && layer.apiToken.trim()) {
+      apiToken = layer.apiToken.trim()
+    } else if (typeof layer.apiTokenEnv === "string" && layer.apiTokenEnv.trim()) {
+      const fromEnv = process.env[layer.apiTokenEnv.trim()]?.trim()
+      if (fromEnv) apiToken = fromEnv
+    }
+    if (layer.apiHeaders && typeof layer.apiHeaders === "object" && !Array.isArray(layer.apiHeaders)) {
+      for (const [k, v] of Object.entries(layer.apiHeaders)) {
+        if (typeof v === "string") apiHeaders[k] = v
+      }
+    }
+  }
+  return { apiToken, apiHeaders }
+}
+
+function extractResultErrorText(toolResult) {
+  if (!toolResult || !toolResult.isError || !Array.isArray(toolResult.content)) return ""
+  const text = toolResult.content
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("\n")
+  try {
+    const parsed = JSON.parse(text)
+    if (typeof parsed?.error === "string") return parsed.error
+  } catch {
+    /* keep raw text */
+  }
+  return text
+}
+
+async function getWorkerBankMeta(worker) {
+  if (worker.bankMeta) return worker.bankMeta
+  if (!worker.toolNames.has("hindsight_diagnose")) return null
+  try {
+    const res = await worker.client.callTool(
+      { name: "hindsight_diagnose", arguments: {} },
+      undefined,
+      { timeout: 10_000 }
+    )
+    const text = res?.content?.[0]?.text
+    if (typeof text !== "string") return null
+    const parsed = JSON.parse(text)
+    if (parsed?.bank_id && parsed?.config?.api_url) {
+      worker.bankMeta = {
+        bankId: String(parsed.bank_id),
+        apiUrl: String(parsed.config.api_url).replace(/\/+$/, ""),
+      }
+      return worker.bankMeta
+    }
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+async function tryReflectDegradedFallback({ worker, query, configFile, harness, reflectError }) {
+  if (process.env.ANTIGRAVITY_HINDSIGHT_REFLECT_FALLBACK === "0") return null
+  if (!query || typeof query !== "string") return null
+
+  const meta = await getWorkerBankMeta(worker)
+  if (!meta) return null
+
+  const { apiToken, apiHeaders } = resolveFallbackAuth(configFile, harness, worker.cwd, meta.bankId)
+  const headers = {
+    "Content-Type": "application/json",
+    "Accept-Encoding": "identity",
+    ...apiHeaders,
+    ...(apiToken ? { Authorization: `Bearer ${apiToken}` } : {}),
+  }
+
+  const recallPromise = (async () => {
+    try {
+      const resp = await fetch(
+        `${meta.apiUrl}/v1/default/banks/${encodeURIComponent(meta.bankId)}/memories/recall`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            query: query.slice(0, 1000),
+            types: ["observation", "experience", "world"],
+            budget: "low",
+            max_tokens: 2000,
+            include: { entities: null },
+          }),
+          signal: AbortSignal.timeout(RECALL_FALLBACK_TIMEOUT_MS),
+        }
+      )
+      if (!resp.ok) return { error: `recall HTTP ${resp.status}`, memories: [] }
+      const json = await resp.json()
+      const memories = (json?.results ?? [])
+        .map((item) => ({
+          ...(item.type ? { type: item.type } : {}),
+          text: String(item.text ?? "").trim(),
+          ...(item.proof_count ? { sources: item.proof_count } : {}),
+        }))
+        .filter((item) => item.text)
+      return { memories }
+    } catch (error) {
+      return { error: error?.message ?? String(error), memories: [] }
+    }
+  })()
+
+  const pagesPromise = (async () => {
+    if (!worker.toolNames.has("hindsight_search_pages")) return []
+    try {
+      const pageRes = await worker.client.callTool(
+        { name: "hindsight_search_pages", arguments: { query: query.slice(0, 500) } },
+        undefined,
+        { timeout: PAGE_FALLBACK_TIMEOUT_MS }
+      )
+      const compacted = compactPageToolResult("hindsight_search_pages", pageRes)
+      const text = compacted?.content?.[0]?.text
+      const parsed = typeof text === "string" ? JSON.parse(text) : null
+      return Array.isArray(parsed?.pages) ? parsed.pages : []
+    } catch {
+      return []
+    }
+  })()
+
+  const [recallOut, matchingPages] = await Promise.all([recallPromise, pagesPromise])
+  if (recallOut.memories.length === 0 && matchingPages.length === 0) return null
+
+  appendRouterLog("WARN", "hindsight_reflect failed transiently; returned recall+pages fallback", {
+    bankId: meta.bankId,
+    reflectError,
+    recalled: recallOut.memories.length,
+    pages: matchingPages.length,
+  })
+
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(
+          {
+            degraded: true,
+            reflect_error: reflectError,
+            note: "Hindsight server /reflect failed transiently (e.g. 60s proxy reset or upstream LLM 503). Returned raw recalled memories and matching pages directly without server-side LLM synthesis; synthesize your answer from these records.",
+            bank_id: meta.bankId,
+            memories: recallOut.memories,
+            ...(matchingPages.length ? { matching_pages: matchingPages } : {}),
+            ...(recallOut.error ? { recall_error: recallOut.error } : {}),
+          },
+          null,
+          2
+        ),
+      },
+    ],
+  }
 }
 
 function attachRouterDiagnostics(toolResult, routerMeta) {
@@ -594,6 +852,7 @@ export function createRouterServer({
       upstream_version: upstream.version,
       resolved_workspace: resolved.cwd,
       resolution_source: resolved.source,
+      ...(resolved.sessionWorkspaces?.length ? { session_workspaces: resolved.sessionWorkspaces } : {}),
       process_cwd: process.cwd(),
       bridge_dir: bridgeDataDir(),
     }
@@ -657,6 +916,22 @@ export function createRouterServer({
             ...routerMeta,
             pool_size: pool.activeWorkerCount(),
           })
+        }
+        if (toolName === "hindsight_list_pages" || toolName === "hindsight_search_pages") {
+          return compactPageToolResult(toolName, result)
+        }
+        if (toolName === "hindsight_reflect" && result?.isError) {
+          const errText = extractResultErrorText(result)
+          if (TRANSIENT_REFLECT_ERROR_RE.test(errText)) {
+            const fallback = await tryReflectDegradedFallback({
+              worker,
+              query: forwardedArgs.query,
+              configFile,
+              harness,
+              reflectError: errText,
+            })
+            if (fallback) return fallback
+          }
         }
         return result
       } catch (error) {

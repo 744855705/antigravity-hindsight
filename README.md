@@ -12,9 +12,11 @@ In **Antigravity Desktop**, the global MCP process is spawned once from `/` (or 
 
 `antigravity-hindsight` keeps **100% of upstream code untouched** (installed as a standard npm dependency) and adds a thin outer layer:
 1. **`src/mcp-router.js`**: Exposes the exact upstream tool suite regardless of host launch cwd, and lazily spawns/caches one untouched upstream `dist/mcp-server.js` worker per workspace with `HINDSIGHT_MCP_PROJECT_CWD=<workspace>`.
-2. **`hooks/pre-tool-use.js` & `hooks/pre-invocation.js`**: Capture Antigravity's authoritative session workspace (`workspacePaths[0] || cwd`) and bridge it per call to the MCP router (with fail-closed protection under ambiguity and zero cross-workspace leakage).
-3. **Config hot-reload**: Editing `~/.hindsight/coding-agent.json` (e.g., adding a new repo to `optInPaths`) automatically recycles workers on the next tool call — no Antigravity restart required.
-4. **Coexists with DSH & `agent-hindsight-digest`**: Only replaces Antigravity's official registration. DeepSeek Harness stays untouched, and `agent-hindsight-digest` continues handling decision-layer write-back (`retainSessions: false`).
+2. **`hooks/pre-tool-use.js` & `hooks/pre-invocation.js`**: Capture Antigravity's authoritative session workspaces (`workspacePaths` / `cwd`) and bridge them per call to the MCP router. Explicit `workspace_cwd` always lets you switch between multiple open repositories in a multi-workspace session (still enforcing `~/.hindsight/coding-agent.json` `optInPaths`).
+3. **Resilient `hindsight_reflect` fallback**: If the remote Hindsight server's `/reflect` hits a transient transport/proxy reset (`ECONNRESET`, `502`/`503`/`504`, `model_unavailable`), automatically degrades to direct `/memories/recall` + `hindsight_search_pages` (no server-side LLM needed; disable via `ANTIGRAVITY_HINDSIGHT_REFLECT_FALLBACK=0`).
+4. **Compact page descriptions**: Strips repetitive `Scope this page to ...` prompt boilerplate from `hindsight_list_pages` / `hindsight_search_pages` `description` fields to save context tokens (`hindsight_read_page` stays verbatim; disable via `ANTIGRAVITY_HINDSIGHT_COMPACT_DESCRIPTIONS=0`).
+5. **Config hot-reload**: Editing `~/.hindsight/coding-agent.json` (e.g., adding a new repo to `optInPaths`) automatically recycles workers on the next tool call — no Antigravity restart required.
+6. **Coexists with DSH & `agent-hindsight-digest`**: Only replaces Antigravity's official registration. DeepSeek Harness stays untouched, and `agent-hindsight-digest` continues handling decision-layer write-back (`retainSessions: false`).
 
 ## Migration & Multi-Client Rollout Guide
 

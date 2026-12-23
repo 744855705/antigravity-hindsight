@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process"
 import { resolveUpstream } from "../src/upstream.js"
 import {
   antigravityEventCwd,
+  antigravityEventWorkspaces,
   appendRouterLog,
   parseStdinJsonBuffer,
   readStdinBuffer,
@@ -21,12 +22,14 @@ import {
 
 const rawStdin = readStdinBuffer()
 const ev = parseStdinJsonBuffer(rawStdin)
-const cwd = antigravityEventCwd(ev)
+const workspaces = antigravityEventWorkspaces(ev)
+const cwd = workspaces[0] || antigravityEventCwd(ev)
 
 if (cwd) {
   recordSessionWorkspace({
     conversationId: ev.conversationId,
     cwd,
+    workspaces,
     source: "pre-invocation",
   })
 }

@@ -22,6 +22,7 @@
      ```json
      "injectTimeoutMs": 15000
      ```
+   - 如果自建服务端前有反向代理（Nginx / Caddy / 云 SLB 等），建议将 `proxy_read_timeout` 调大到 `>= 300s` 以避免长耗时 `/reflect` 在 60 秒被 TCP 重置（`ECONNRESET`）；即便服务端 `/reflect` 临时断连或上游 LLM 报 `503`，本插件也会自动降级调用 `/memories/recall` + 页面搜索返回原始记忆事实。
    - 如果同时安装了写入插件 `agent-hindsight-digest`，请确保配置保持 `"retainSessions": false`（避免重复写入同一会话）。
 
 ---

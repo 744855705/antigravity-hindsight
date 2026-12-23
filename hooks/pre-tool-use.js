@@ -11,6 +11,7 @@
 
 import {
   antigravityEventCwd,
+  antigravityEventWorkspaces,
   appendRouterLog,
   normalizeHindsightToolCall,
   parseStdinJsonBuffer,
@@ -21,13 +22,15 @@ import {
 
 try {
   const ev = parseStdinJsonBuffer(readStdinBuffer())
-  const cwd = antigravityEventCwd(ev)
+  const workspaces = antigravityEventWorkspaces(ev)
+  const cwd = workspaces[0] || antigravityEventCwd(ev)
   const toolCall = ev.toolCall
 
   if (cwd) {
     recordSessionWorkspace({
       conversationId: ev.conversationId,
       cwd,
+      workspaces,
       source: "pre-tool-use",
     })
   }
@@ -38,6 +41,7 @@ try {
       toolName: matched.toolName,
       args: matched.innerArgs,
       cwd,
+      workspaces,
       conversationId: ev.conversationId,
       toolCallId: toolCall?.id,
       rawToolName: toolCall?.name,

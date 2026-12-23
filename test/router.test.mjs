@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -8,6 +9,7 @@ import test from "node:test"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
+import { compactPageDescription } from "../src/mcp-router.js"
 import { PLUGIN_ROOT } from "../src/upstream.js"
 import {
   canonicalPath,
@@ -366,5 +368,187 @@ test("mcp_config.json exact launcher works when spawned from cwd=/", async (t) =
   const listed = await client.listTools()
   assert.ok((listed.tools?.length ?? 0) >= 6, "mcp_config.json launcher should expose upstream tools")
 })
+
+test("multi-workspace explicit workspace_cwd overrides session primary and works even for PLUGIN_ROOT", async (t) => {
+  const sandbox = mkdtempSync(path.join(os.tmpdir(), "ag-hindsight-multiws-"))
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }))
+
+  const repoPrimary = makeTempGitRepo(sandbox, "repo-primary")
+  const configFile = path.join(sandbox, "coding-agent.json")
+  const dataDir = path.join(sandbox, "bridge-data")
+
+  writeConfig(configFile, {
+    serverMode: "self-hosted",
+    apiUrl: "http://127.0.0.1:1",
+    apiToken: "test-token",
+    bankIdTemplate: "coding-agent::{gitProject}",
+    retainSessions: false,
+    optInOnly: true,
+    optInPaths: [repoPrimary, PLUGIN_ROOT],
+  })
+
+  // Router launched with process.cwd() === PLUGIN_ROOT (matching Antigravity plugin MCP behavior)
+  const { client } = await connectRouter({ configFile, dataDir, cwd: PLUGIN_ROOT })
+  t.after(async () => {
+    await client.close().catch(() => {})
+  })
+
+  // Record a multi-workspace session where repoPrimary is workspacePaths[0] and PLUGIN_ROOT is workspacePaths[1]
+  const prevEnv = process.env.ANTIGRAVITY_HINDSIGHT_DATA
+  process.env.ANTIGRAVITY_HINDSIGHT_DATA = dataDir
+  try {
+    recordSessionWorkspace({
+      conversationId: "conv-multi",
+      cwd: repoPrimary,
+      workspaces: [repoPrimary, PLUGIN_ROOT],
+    })
+  } finally {
+    if (prevEnv === undefined) delete process.env.ANTIGRAVITY_HINDSIGHT_DATA
+    else process.env.ANTIGRAVITY_HINDSIGHT_DATA = prevEnv
+  }
+
+  // Without workspace_cwd -> resolves to primary workspace
+  const primaryDiag = parseToolJson(await client.callTool({ name: "hindsight_diagnose", arguments: {} }))
+  assert.equal(primaryDiag.bank_id, "coding-agent::repo-primary")
+  assert.equal(primaryDiag._router.resolution_source, "pre-invocation-single")
+  assert.equal(primaryDiag._router.pool_size, 1)
+
+  // Even if PreToolUse wrote a ticket for repoPrimary, explicit workspace_cwd=PLUGIN_ROOT MUST win
+  runPreToolHook({
+    dataDir,
+    workspace: repoPrimary,
+    toolName: "call_mcp_tool",
+    args: {
+      ServerName: "antigravity-hindsight_hindsight",
+      ToolName: "hindsight_diagnose",
+      Arguments: { workspace_cwd: PLUGIN_ROOT },
+    },
+    conversationId: "conv-multi",
+  })
+  const pluginDiag = parseToolJson(
+    await client.callTool({ name: "hindsight_diagnose", arguments: { workspace_cwd: PLUGIN_ROOT } })
+  )
+  assert.equal(canonicalPath(pluginDiag.workspace), canonicalPath(PLUGIN_ROOT))
+  assert.equal(pluginDiag.bank_id, `coding-agent::${path.basename(PLUGIN_ROOT)}`)
+  assert.equal(pluginDiag._router.resolution_source, "explicit-arg")
+  assert.equal(pluginDiag._router.pool_size, 2)
+})
+
+test("hindsight_reflect degrades gracefully to /memories/recall + compact pages on ECONNRESET", async (t) => {
+  const sandbox = mkdtempSync(path.join(os.tmpdir(), "ag-hindsight-reflect-"))
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }))
+
+  const repo = makeTempGitRepo(sandbox, "repo-reflect")
+  const verboseDesc =
+    "What are the significant technical decisions made in this project and the rationale behind them? Scope this page to repo-reflect ITSELF: the bank also holds facts about external tools and libraries that belong to somebody else's codebase."
+
+  const server = http.createServer((req, res) => {
+    const url = req.url || ""
+    if (req.method === "POST" && url.includes("/reflect")) {
+      // Simulate 60s reverse-proxy TCP reset
+      req.socket.destroy()
+      return
+    }
+    if (req.method === "POST" && url.includes("/memories/recall")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          results: [
+            { type: "observation", text: "Decision A: keep upstream zero-patch", proof_count: 3 },
+            { type: "world", text: "Decision B: route per workspace_cwd" },
+          ],
+        })
+      )
+      return
+    }
+    if (req.method === "GET" && url.includes("/pages/search")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          results: [
+            {
+              id: "kp-decisions",
+              name: "Key decisions and rationale",
+              source_query: verboseDesc,
+              snippet: "Zero-patch upstream wrapper...",
+            },
+          ],
+        })
+      )
+      return
+    }
+    if (req.method === "GET" && url.includes("/pages/tree")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          roots: [
+            {
+              kind: "page",
+              id: "kp-decisions",
+              name: "Key decisions and rationale",
+              description: verboseDesc,
+            },
+          ],
+        })
+      )
+      return
+    }
+    res.writeHead(404, { "Content-Type": "application/json" })
+    res.end(JSON.stringify({ detail: "not found" }))
+  })
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => server.close())
+  const { port } = server.address()
+
+  const configFile = path.join(sandbox, "coding-agent.json")
+  const dataDir = path.join(sandbox, "bridge-data")
+  writeConfig(configFile, {
+    serverMode: "self-hosted",
+    apiUrl: `http://127.0.0.1:${port}`,
+    apiToken: "test-token",
+    bankIdTemplate: "coding-agent::{gitProject}",
+    optInOnly: true,
+    optInPaths: [repo],
+  })
+
+  const { client } = await connectRouter({ configFile, dataDir, cwd: "/" })
+  t.after(async () => {
+    await client.close().catch(() => {})
+  })
+
+  // 1. list_pages trims repetitive "Scope this page to ..." prompt boilerplate
+  const pagesRes = parseToolJson(
+    await client.callTool({ name: "hindsight_list_pages", arguments: { workspace_cwd: repo } })
+  )
+  assert.equal(pagesRes.items.length, 1)
+  assert.ok(!pagesRes.items[0].description.includes("Scope this page to"))
+  assert.ok(pagesRes.items[0].description.length <= 160)
+
+  // 2. reflect ECONNRESET degrades smoothly to recall + matching_pages
+  const reflectRaw = await client.callTool({
+    name: "hindsight_reflect",
+    arguments: { query: "为什么零侵入？", workspace_cwd: repo },
+  })
+  assert.ok(!reflectRaw.isError, "degraded reflect fallback should return structured non-error output")
+  const reflectRes = parseToolJson(reflectRaw)
+  assert.equal(reflectRes.degraded, true)
+  assert.equal(reflectRes.bank_id, "coding-agent::repo-reflect")
+  assert.equal(reflectRes.memories.length, 2)
+  assert.equal(reflectRes.memories[0].text, "Decision A: keep upstream zero-patch")
+  assert.equal(reflectRes.matching_pages.length, 1)
+  assert.ok(!reflectRes.matching_pages[0].description.includes("Scope this page to"))
+})
+
+test("compactPageDescription strips Scope boilerplate and keeps concise summary", () => {
+  const raw =
+    "What are the core concepts, domain abstractions, and key entities in this project — the vocabulary a developer must understand? For each, explain what it represents. Scope this page to foo ITSELF: very long boilerplate..."
+  const out = compactPageDescription(raw)
+  assert.equal(
+    out,
+    "What are the core concepts, domain abstractions, and key entities in this project — the vocabulary a developer must understand?"
+  )
+})
+
 
 
